@@ -361,7 +361,8 @@ def get_current_user(
         return {
             "id": user["id"],
             "name": user["name"],
-            "email": user["email"]
+            "email": user["email"],
+            "role": user.get("role", "user")
         }
 
     except PyMongoError:
@@ -369,7 +370,23 @@ def get_current_user(
             status_code=500,
             detail="Could not verify user."
         )
+# ==========================================
+# ADMIN AUTHORIZATION
+# ==========================================
 
+def require_admin(
+    current_user: dict = Depends(get_current_user)
+):
+    if (
+        current_user["email"].lower() != "admin@gmail.com"
+        or current_user.get("role") != "admin"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the administrator can perform this action."
+        )
+
+    return current_user
 # ==========================================
 # PEER AGENT AUTHENTICATION
 # ==========================================
@@ -571,9 +588,15 @@ def register_user(data: UserRegistration):
             "name": name,
             "email": email,
             "password_hash": hashed_password,
+            "role": (
+    "admin"
+    if email == "admin@gmail.com"
+    else "user"
+),
             "created_at": datetime.now(
                 timezone.utc
             ).isoformat()
+            
         }
 
         collection.insert_one(user)
@@ -1015,7 +1038,16 @@ def browser_peer_heartbeat(
             NAMESPACE_URL,
             f"peerrank:{current_user['id']}:{data.device_id}"
         )
-    )
+    )     existing_peer = collection.find_one({
+        "_id": peer_id,
+        "admin_disabled": True
+    })
+
+    if existing_peer:
+        raise HTTPException(
+            status_code=403,
+            detail="This peer has been disabled by the administrator."
+        )
 
     current_time = datetime.now(timezone.utc).isoformat()
 
@@ -1084,6 +1116,7 @@ def browser_peer_heartbeat(
 # ==========================================
 
 
+
 @app.get("/peers")
 def get_peers(
     current_user: dict = Depends(get_current_user)
@@ -1093,27 +1126,30 @@ def get_peers(
     try:
         now = datetime.now(timezone.utc)
 
-        # Get all peers
-        peers = list(
-            collection.find(
-                {},
-                {
-                    "_id": 1,
-                    "id": 1,
-                    "owner_id": 1,
-                    "peer_name": 1,
-                    "response_time_ms": 1,
-                    "upload_speed_mbps": 1,
-                    "availability": 1,
-                    "active_transfers": 1,
-                    "status": 1,
-                    "last_seen": 1,
-                    "discoverable": 1
-                }
-            )
-        )
+        # Show peers seen within the last 24 hours
+        MAX_OFFLINE_SECONDS = 24 * 60 * 60
 
-        # Get usernames from MongoDB
+        peers = list(
+    collection.find(
+        {},
+        {
+            "_id": 1,
+            "id": 1,
+            "owner_id": 1,
+            "device_id": 1,
+            "peer_name": 1,
+            "response_time_ms": 1,
+            "upload_speed_mbps": 1,
+            "availability": 1,
+            "active_transfers": 1,
+            "status": 1,
+            "last_seen": 1,
+            "discoverable": 1
+        }
+    )
+)
+
+        # Get usernames
         users = list(
             get_users_collection().find(
                 {},
@@ -1131,58 +1167,122 @@ def get_peers(
             if user.get("id") and user.get("name")
         }
 
-        public_peers = []
+
+                # Remove duplicate records for the same user's device
+        latest_device_peers = {}
 
         for peer in peers:
 
-            # Skip peers that are not discoverable
+            device_id = peer.get("device_id")
+            owner_id = peer.get("owner_id")
+
+            # Keep legacy peers separately
+            if not device_id or not owner_id:
+                continue
+
+            # Same device belonging to the same account
+            device_key = (owner_id, device_id)
+
+            if device_key not in latest_device_peers:
+                latest_device_peers[device_key] = peer
+                continue
+
+            existing_time = str(
+                latest_device_peers[device_key].get(
+                    "last_seen", ""
+                )
+            )
+
+            current_time = str(
+                peer.get("last_seen", "")
+            )
+
+            if current_time > existing_time:
+                latest_device_peers[device_key] = peer
+
+        # Keep legacy peers without device IDs
+        legacy_peers = [
+            peer for peer in peers
+            if not peer.get("device_id")
+            or not peer.get("owner_id")
+        ]
+
+        peers = (
+            list(latest_device_peers.values())
+            + legacy_peers
+        )
+
+        public_peers = []
+
+  
+
+
+        for peer in peers:
+
+            # Ignore peers that are not discoverable
             if peer.get("discoverable", True) is False:
                 continue
 
             peer_id = peer.get("id") or str(peer["_id"])
 
             last_seen = peer.get("last_seen")
-            status = "Unknown"
 
-            if last_seen:
-                try:
-                    if isinstance(last_seen, datetime):
-                        last_seen_time = last_seen
-                    else:
-                        last_seen_time = datetime.fromisoformat(
-                            str(last_seen).replace("Z", "+00:00")
-                        )
+            # Ignore peers without a valid last_seen value
+            if not last_seen:
+                continue
 
-                    if last_seen_time.tzinfo is None:
-                        last_seen_time = last_seen_time.replace(
-                            tzinfo=timezone.utc
-                        )
-
-                    elapsed = (
-                        now - last_seen_time
-                    ).total_seconds()
-
-                    status = (
-                        "Online"
-                        if 0 <= elapsed <= 60
-                        else "Offline"
+            try:
+                if isinstance(last_seen, datetime):
+                    last_seen_time = last_seen
+                else:
+                    last_seen_time = datetime.fromisoformat(
+                        str(last_seen).replace("Z", "+00:00")
                     )
 
-                    collection.update_one(
-                        {"_id": peer["_id"]},
-                        {"$set": {"status": status}}
+                if last_seen_time.tzinfo is None:
+                    last_seen_time = last_seen_time.replace(
+                        tzinfo=timezone.utc
                     )
 
-                except (ValueError, TypeError):
-                    status = "Unknown"
+                elapsed = (
+                    now - last_seen_time
+                ).total_seconds()
 
-            # Get account username using owner_id
+            except (ValueError, TypeError):
+                continue
+
+            # Hide peers not seen for more than 24 hours
+            if elapsed < 0 or elapsed > MAX_OFFLINE_SECONDS:
+                continue
+
+            # Calculate online/offline status
+            status = (
+                "Online"
+                if elapsed <= 60
+                else "Offline"
+            )
+
+            # Update status in MongoDB
+            collection.update_one(
+                {"_id": peer["_id"]},
+                {"$set": {"status": status}}
+            )
+
+            # Get username
             owner_id = peer.get("owner_id")
 
-            display_name = user_names.get(
+            owner_name = user_names.get(
                 owner_id,
-                peer.get("peer_name", "Unknown peer")
+                "Unknown peer"
             )
+
+            # Get device name
+            device_name = peer.get("peer_name")
+
+            if device_name and device_name.lower() != owner_name.lower():
+                display_name = f"{owner_name} ({device_name})"
+            else:
+                display_name = f"{owner_name} ({peer_id[:8]})"
 
             public_peers.append({
                 "id": peer_id,
@@ -1213,7 +1313,65 @@ def get_peers(
             status_code=500,
             detail="Could not retrieve peers."
         )
+# ==========================================
+# ADMIN: DELETE / DISABLE A PEER
+# ==========================================
 
+@app.delete("/peers/{peer_id}")
+async def delete_peer(
+    peer_id: str,
+    admin: dict = Depends(require_admin)
+):
+    collection = get_peers_collection()
+
+    try:
+        peer = collection.find_one({
+            "_id": peer_id
+        })
+
+        if not peer:
+            raise HTTPException(
+                status_code=404,
+                detail="Peer not found."
+            )
+
+        # Disable the peer instead of permanently deleting
+        # its database record and associated history.
+        collection.update_one(
+            {"_id": peer_id},
+            {
+                "$set": {
+                    "admin_disabled": True,
+                    "discoverable": False,
+                    "status": "Offline"
+                }
+            }
+        )
+
+        # Disconnect its active signaling connection, if any.
+        websocket = signaling_manager.connections.pop(
+            peer_id, None
+        )
+
+        if websocket:
+            try:
+                await websocket.close(
+                    code=1008,
+                    reason="Peer disabled by administrator."
+                )
+            except Exception:
+                pass
+
+        return {
+            "message": "Peer removed from the network successfully.",
+            "peer_id": peer_id
+        }
+
+    except PyMongoError:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not remove peer."
+        )
 # ==========================================
 # GET ONLINE PEER RANKINGS
 # ==========================================
