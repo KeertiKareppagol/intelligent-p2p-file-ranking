@@ -1038,7 +1038,9 @@ def browser_peer_heartbeat(
             NAMESPACE_URL,
             f"peerrank:{current_user['id']}:{data.device_id}"
         )
-    )     existing_peer = collection.find_one({
+    )
+
+    existing_peer = collection.find_one({
         "_id": peer_id,
         "admin_disabled": True
     })
