@@ -479,7 +479,9 @@ def get_database():
 
         return client["peerrank"]
 
-    except PyMongoError:
+    except PyMongoError as e:
+
+        print("MONGODB CONNECTION ERROR:", type(e).__name__, str(e))
 
         client = None
 
